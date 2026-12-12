@@ -7,6 +7,7 @@
 // path as a plugin's.
 #define VICEHOOK_BUILDING
 #include <windows.h>
+#include <share.h>  // _SH_DENYNO (MSVC brings it in with stdio.h, mingw-w64 does not)
 
 #include <algorithm>
 #include <cmath>

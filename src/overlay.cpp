@@ -13,6 +13,11 @@
 // rectangles and images straight into the DIB, text with GDI. Only the box around
 // what is drawn is painted and shown (the window is moved and sized to it), so
 // a small menu costs a small repaint, not a whole 4K frame.
+//
+// Under MacBox (macbox-gdk on macOS) the game shows through a Metal view, and a
+// layered window of Wine's does not appear above it. There the software painting
+// goes to MacBox's plugin overlay instead, which composites it over each frame
+// on present (macbox.h).
 #define VICEHOOK_BUILDING
 #include <windows.h>
 #include <d2d1.h>
@@ -28,6 +33,7 @@
 #include <vector>
 
 #include "core.h"
+#include "macbox.h"
 #include "../sdk/inc/main.h"
 
 #pragma comment(lib, "d2d1.lib")
@@ -434,6 +440,67 @@ void saveSnapshot(IWICImagingFactory* wic, void* bits, int w, int h, POINT at) {
     else vhLog("overlay: ViceOverlay.png not saved");
 }
 
+// Under MacBox: the list painted in software, handed to MacBox's overlay as straight-alpha RGBA covering the
+// frame from its top down to the bottom of what is drawn (MacBox places it at the top left, unscaled).
+void macboxPass(const MacboxPluginApi& mb, Soft& sw, IWICImagingFactory* wic, const std::vector<Item>& items,
+                bool dirty) {
+    static uint64_t handle;
+    static bool shown, logged;
+    static uint32_t lastW, lastH;
+    static std::vector<uint32_t> box;  // premultiplied BGRA, the box around what is drawn
+    static std::vector<uint8_t> out;   // straight RGBA, frame rows 0 .. bottom of the box
+    if (!handle) handle = mb.overlay_register("ViceHook");
+    if (!handle) return;
+    uint32_t w = 0, h = 0;
+    mb.overlay_get_size(&w, &h);
+    if (!w || !h) return;
+    if (!logged) {
+        vhLog("overlay: drawing through MacBox's plugin overlay (%ux%u)", w, h);
+        logged = true;
+    }
+    const bool resized = w != lastW || h != lastH;
+    lastW = w;
+    lastH = h;
+    sw.fw = static_cast<int>(w);
+    sw.fh = static_cast<int>(h);
+    RECT r{};
+    if (items.empty() || !softBounds(sw, wic, items, &r)) {
+        if (shown) {
+            mb.overlay_clear(handle);
+            mb.overlay_commit(handle);
+            shown = false;
+        }
+        return;
+    }
+    if (!dirty && !resized && shown) return;
+    const int bw = r.right - r.left, bh = r.bottom - r.top;
+    box.assign(static_cast<size_t>(bw) * bh, 0u);
+    sw.px = box.data();
+    sw.w = bw;
+    sw.h = bh;
+    sw.ox = r.left;
+    sw.oy = r.top;
+    softPaint(sw, wic, items);
+    GdiFlush();
+    out.assign(static_cast<size_t>(w) * r.bottom * 4, 0);
+    for (int y = 0; y < bh; ++y) {
+        const uint32_t* src = &box[static_cast<size_t>(y) * bw];
+        uint8_t* dst = &out[(static_cast<size_t>(r.top + y) * w + r.left) * 4];
+        for (int x = 0; x < bw; ++x, dst += 4) {
+            const uint32_t p = src[x], a = p >> 24;
+            if (!a) continue;
+            dst[0] = static_cast<uint8_t>(std::min(255u, (((p >> 16) & 255) * 255 + a / 2) / a));
+            dst[1] = static_cast<uint8_t>(std::min(255u, (((p >> 8) & 255) * 255 + a / 2) / a));
+            dst[2] = static_cast<uint8_t>(std::min(255u, ((p & 255) * 255 + a / 2) / a));
+            dst[3] = static_cast<uint8_t>(a);
+        }
+    }
+    mb.overlay_clear(handle);
+    mb.overlay_blit_rgba(handle, w, static_cast<uint32_t>(r.bottom), out.data(), w * 4);
+    mb.overlay_commit(handle);
+    shown = true;
+}
+
 DWORD WINAPI overlayThread(void*) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
@@ -485,6 +552,10 @@ DWORD WINAPI overlayThread(void*) {
             dirty = g_dirty;
             g_dirty = false;
             if (dirty) items = g_published;
+        }
+        if (const MacboxPluginApi* mb = macboxApi()) {
+            macboxPass(*mb, sw, wic, items, dirty);
+            continue;
         }
         if (!owner || !IsWindow(owner)) {
             owner = findGameWindow();
@@ -584,6 +655,18 @@ DWORD WINAPI overlayThread(void*) {
 }
 
 }  // namespace
+
+MacboxPluginApi g_macboxApi;
+std::atomic<const MacboxPluginApi*> g_macbox{nullptr};
+
+const MacboxPluginApi* macboxApi() { return g_macbox.load(std::memory_order_acquire); }
+
+// Called by MacBox right after it loads ViceHook.dll from its plugin folder, before the game starts.
+extern "C" __declspec(dllexport) void macbox_plugin_init(const MacboxPluginApi* api) {
+    if (!api || api->api_version < 1 || api->struct_size < sizeof(MacboxPluginApi)) return;
+    g_macboxApi = *api;
+    g_macbox.store(&g_macboxApi, std::memory_order_release);
+}
 
 void overlaySnapshot() { g_snapAsked = true; }
 

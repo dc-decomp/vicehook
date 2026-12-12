@@ -26,13 +26,29 @@ target_include_directories(minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 # The loader: ViceHook.dll (+ ViceHook.lib, the import library plugins link to)
 add_library(ViceHook SHARED src/core.cpp src/overlay.cpp src/console.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp)
 target_link_libraries(ViceHook PRIVATE minhook psapi)
-target_compile_options(ViceHook PRIVATE /W4 /EHa)
+if(MSVC)
+  target_compile_options(ViceHook PRIVATE /W4 /EHa)
+else()
+  # clang with mingw-w64 (cmake/mingw-clang.cmake): SEH __try/__except through -fms-extensions,
+  # the libraries MSVC takes from #pragma comment, and a self-contained DLL (no libstdc++/winpthread DLLs).
+  target_compile_options(ViceHook PRIVATE -Wall -fms-extensions)
+  target_link_libraries(ViceHook PRIVATE d2d1 dwrite windowscodecs ole32 gdi32 user32 uuid pthread)
+  target_link_options(ViceHook PRIVATE -static -static-libgcc -static-libstdc++)
+  set_target_properties(ViceHook PROPERTIES PREFIX "")  # ViceHook.dll, the name plugins import from
+endif()
 
 # The bundled cheat menu: ViceMenu.asi
 add_library(ViceMenu SHARED menu/menu.cpp)
 target_link_libraries(ViceMenu PRIVATE ViceHook)
 set_target_properties(ViceMenu PROPERTIES SUFFIX ".asi")
-target_compile_options(ViceMenu PRIVATE /W4 /bigobj /utf-8)  # /utf-8: the zh-CN strings
+if(MSVC)
+  target_compile_options(ViceMenu PRIVATE /W4 /bigobj /utf-8)  # /utf-8: the zh-CN strings
+else()
+  target_compile_options(ViceMenu PRIVATE -Wall -fms-extensions)
+  target_link_libraries(ViceMenu PRIVATE winhttp pthread)
+  target_link_options(ViceMenu PRIVATE -static -static-libgcc -static-libstdc++)
+  set_target_properties(ViceMenu PROPERTIES PREFIX "")
+endif()
 target_compile_definitions(ViceMenu PRIVATE _CRT_SECURE_NO_WARNINGS)
 
 # Release zip layout: bin/ (drop-in files) and SDK/ (headers + import library)
@@ -45,14 +61,18 @@ install(FILES README.md LICENSE NOTICE.md DESTINATION .)
 # (without an argument: the console's argument parser only)
 add_executable(selftest tests/selftest.cpp src/overlay.cpp src/console.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp)
 target_link_libraries(selftest PRIVATE minhook psapi)
-target_compile_options(selftest PRIVATE /EHa)
+if(MSVC)
+  target_compile_options(selftest PRIVATE /EHa)
+endif()
 
 # Plugin loading and hot reload with a stand-in plugin: build/Release/reloadtest.exe build/Release/testplugin.asi
 add_library(testplugin SHARED tests/testplugin.cpp)
 set_target_properties(testplugin PROPERTIES SUFFIX ".asi")
 add_executable(reloadtest tests/reloadtest.cpp src/overlay.cpp src/console.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp)
 target_link_libraries(reloadtest PRIVATE minhook psapi)
-target_compile_options(reloadtest PRIVATE /EHa)
+if(MSVC)
+  target_compile_options(reloadtest PRIVATE /EHa)
+endif()
 
 # Spawning experiments in game (docs/SPAWNING.md): copy build/Release/SpawnLab.asi into the mods folder, then reload
 add_library(SpawnLab SHARED tests/spawnlab.cpp)
