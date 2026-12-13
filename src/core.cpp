@@ -433,9 +433,11 @@ void tickGuarded() {
     }
 }
 
+bool skipped(const char* step);
 void hkPlayerPedId(NativeContext* ctx) {
     bool idle = false;
-    if (ctx->argc >= 0 && g_ticking.compare_exchange_strong(idle, true)) {
+    static const bool noTicker = skipped("ticker");
+    if (!noTicker && ctx->argc >= 0 && g_ticking.compare_exchange_strong(idle, true)) {
         t_ours = true;
         tickGuarded();
         t_ours = false;
@@ -606,7 +608,26 @@ void reloadPlugins() {
     showNotification(msg);
 }
 
+// Debugging (VICEHOOK_SKIP=tick,ticker,input,overlay,console,modnames,plugins): leave out start steps
+// to find the one a host does not cope with. tick: no PLAYER_PED_ID hook; ticker: the hook, but no tick.
+bool skipped(const char* step) {
+    static char list[256] = {1};
+    if (list[0] == 1) {
+        DWORD n = GetEnvironmentVariableA("VICEHOOK_SKIP", list, sizeof(list));
+        if (n == 0 || n >= sizeof(list)) list[0] = 0;
+    }
+    size_t len = strlen(step);
+    for (const char* p = list; (p = strstr(p, step)); p += len)
+        if ((p == list || p[-1] == ',') && (p[len] == 0 || p[len] == ',')) return true;
+    return false;
+}
+
 DWORD WINAPI start(void*) {
+    {
+        char list[256];
+        DWORD n = GetEnvironmentVariableA("VICEHOOK_SKIP", list, sizeof(list));
+        if (n && n < sizeof(list)) vhLog("VICEHOOK_SKIP=%s", list);
+    }
     for (int i = 0; !(g_base = findGameImage()); i++) {
         if (i == 6000) {
             vhLog("no game image (a module naming game_scarlett_master.pdb, or victory-image-* / darner-image-* / larp-image-*) "
@@ -632,23 +653,27 @@ DWORD WINAPI start(void*) {
     void* target = ped->second;
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK) { vhLog("MinHook did not start (%s): ViceHook stays off", MH_StatusToString(st)); return 0; }
+    if (skipped("tick")) {
+        vhLog("VICEHOOK_SKIP: no tick hook, nothing else starts");
+        return 0;
+    }
     st = MH_CreateHook(target, reinterpret_cast<void*>(&hkPlayerPedId), reinterpret_cast<void**>(&g_origPlayerPedId));
     if (st == MH_OK) st = MH_EnableHook(target);
     if (st != MH_OK) { vhLog("hooking the tick failed (%s): ViceHook stays off", MH_StatusToString(st)); return 0; }
     ped->second = reinterpret_cast<void*>(g_origPlayerPedId);  // plugins' own calls skip the detour
     vhLog("tick on PLAYER_PED_ID at game+0x%llX", static_cast<unsigned long long>(static_cast<uint8_t*>(target) - g_base));
 
-    inputStart();
-    overlayStart();
-    consoleStart();
+    if (!skipped("input")) inputStart();
+    if (!skipped("overlay")) overlayStart();
+    if (!skipped("console")) consoleStart();
     wchar_t temp[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, temp)) {
+    if (!skipped("modnames") && GetTempPathW(MAX_PATH, temp)) {
         g_shadowRoot = std::wstring(temp) + L"ViceHook";
         hookModuleNames();
         if (!g_shadowRoot.empty()) sweepShadows();
     }
     AddDllDirectory(g_dir.c_str());
-    loadPlugins();
+    if (!skipped("plugins")) loadPlugins();
     vhLog("ready: ` opens the console, Insert reloads the plugins");
     return 0;
 }
